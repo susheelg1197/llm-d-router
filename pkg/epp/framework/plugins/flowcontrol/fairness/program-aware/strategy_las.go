@@ -111,6 +111,22 @@ func (s *lasState) meanOutput() float64 {
 	return s.outputSum / float64(s.outputCount)
 }
 
+// lasEstimate is the cost OnPreRequest charged for a request, and when.
+type lasEstimate struct {
+	cost      float64
+	chargedAt time.Time
+}
+
+// remaining returns what is left of the estimate in the attained service at now, after decay.
+// halfLifeSeconds of 0 disables decay.
+func (e lasEstimate) remaining(now time.Time, halfLifeSeconds float64) float64 {
+	elapsed := now.Sub(e.chargedAt).Seconds()
+	if halfLifeSeconds <= 0 || elapsed <= 0 {
+		return e.cost
+	}
+	return e.cost * math.Exp2(-elapsed/halfLifeSeconds)
+}
+
 func newAttainedServiceCollector(labels prometheus.Labels) *prometheus.GaugeVec {
 	return prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -232,11 +248,13 @@ func (s *LASStrategy) OnPreRequest(_ *ProgramMetrics, request *fwksched.Inferenc
 	id := programIDFor(request)
 	st := s.getOrCreateState(id)
 	cost := weightInputToken*float64(promptTokens) + weightOutputToken*st.meanOutput()
-	request.PutAttribute(estimateAttributeKey, cost)
-	setProgramGauge(s.attainedServiceTokens, id, st.AddService(cost, time.Now(), s.halfLifeSeconds))
+	now := time.Now()
+	request.PutAttribute(estimateAttributeKey, lasEstimate{cost: cost, chargedAt: now})
+	setProgramGauge(s.attainedServiceTokens, id, st.AddService(cost, now, s.halfLifeSeconds))
 }
 
-// OnCompleted charges the actual cost, less any estimate charged at OnPreRequest.
+// OnCompleted charges the actual cost, less what decay has left of any estimate charged at
+// OnPreRequest, so the total matches charging only at completion.
 func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrh.Response) {
 	if request == nil || response == nil {
 		return
@@ -245,15 +263,16 @@ func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.Inference
 	cost := float64(weightInputToken*int64(promptTokens) + weightOutputToken*int64(completionTokens))
 	id := programIDFor(request)
 	st := s.getOrCreateState(id)
+	now := time.Now()
 	if s.chargeEstimateAtDispatch {
 		if !response.IsErrorResponse() {
 			st.recordOutput(completionTokens)
 		}
-		if estimate, ok := fwksched.ReadRequestAttribute[float64](request, estimateAttributeKey); ok {
-			cost -= estimate
+		if estimate, ok := fwksched.ReadRequestAttribute[lasEstimate](request, estimateAttributeKey); ok {
+			cost -= estimate.remaining(now, s.halfLifeSeconds)
 		}
 	}
-	service := st.AddService(cost, time.Now(), s.halfLifeSeconds)
+	service := st.AddService(cost, now, s.halfLifeSeconds)
 	setProgramGauge(s.attainedServiceTokens, id, service)
 }
 

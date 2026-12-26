@@ -351,6 +351,40 @@ func TestLAS_Estimate_ChargedAtPreRequestAndSettledAtCompletion(t *testing.T) {
 	assert.Equal(t, 200.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
 }
 
+// Part of an estimate decays while its request runs. Completion takes back only what is left, so
+// attained service matches charging at completion.
+func TestLAS_Estimate_SettlementAccountsForDecay(t *testing.T) {
+	const halfLife = 60.0
+	for name, tc := range map[string]struct {
+		output  int
+		elapsed time.Duration
+	}{
+		"overestimate":     {10, 60 * time.Second},
+		"perfect_estimate": {priorOutputTokens, 60 * time.Second},
+		"underestimate":    {2000, 90 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &LASStrategy{chargeEstimateAtDispatch: true, halfLifeSeconds: halfLife}
+			req := &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)}
+			s.OnPreRequest(nil, req)
+
+			// Move the charge into the past instead of sleeping.
+			st := s.getOrCreateState("alpha")
+			st.decayAnchor = st.decayAnchor.Add(-tc.elapsed)
+			estimate, ok := fwksched.ReadRequestAttribute[lasEstimate](req, estimateAttributeKey)
+			require.True(t, ok)
+			estimate.chargedAt = estimate.chargedAt.Add(-tc.elapsed)
+			req.PutAttribute(estimateAttributeKey, estimate)
+
+			resp := &fwkrh.Response{EndOfStream: true}
+			resp.Usage.PromptTokens = 100
+			resp.Usage.CompletionTokens = tc.output
+			s.OnCompleted(nil, req, resp)
+			assert.InDelta(t, 100+2*float64(tc.output), st.Service(time.Now(), halfLife), 1)
+		})
+	}
+}
+
 // The output estimate follows the program's completed requests.
 func TestLAS_Estimate_FollowsMeanCompletedOutput(t *testing.T) {
 	s := &LASStrategy{chargeEstimateAtDispatch: true}
