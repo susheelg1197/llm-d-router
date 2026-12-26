@@ -50,6 +50,9 @@ type Config struct {
 	LASWeightService   float64 `json:"lasWeightService,omitempty"`
 	LASWeightHeadWait  float64 `json:"lasWeightHeadWait,omitempty"`
 	LASHalfLifeSeconds float64 `json:"lasHalfLifeSeconds,omitempty"`
+	// LASChargeEstimateAtDispatch charges an estimated cost at PreRequest and settles the
+	// difference from the actual cost at end of stream.
+	LASChargeEstimateAtDispatch bool `json:"lasChargeEstimateAtDispatch,omitempty"`
 
 	TurnPriorityTimeWeight        float64 `json:"turnPriorityTimeWeight,omitempty"`
 	TurnPriorityInactivitySeconds float64 `json:"turnPriorityInactivitySeconds,omitempty"`
@@ -160,9 +163,10 @@ func (p *ProgramAwarePlugin) TypedName() plugin.TypedName {
 }
 
 // Produces declares the enqueue time Pick stashes on the request for this
-// plugin's own PreRequest to read back.
+// plugin's own PreRequest to read back, and the LAS dispatch estimate that
+// PreRequest stashes for ResponseBody.
 func (p *ProgramAwarePlugin) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{enqueueTimeAttributeKey: time.Time{}}
+	return map[plugin.DataKey]any{enqueueTimeAttributeKey: time.Time{}, estimateAttributeKey: float64(0)}
 }
 
 // Consumes declares the request data the configured strategy reads.

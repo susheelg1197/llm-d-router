@@ -335,3 +335,63 @@ func TestRangeNormalize(t *testing.T) {
 	assert.InDelta(t, 0.25, rangeNormalize(2.5, 0, 10), 0.001)
 	assert.True(t, math.IsNaN(rangeNormalize(0, 1, 1)) || rangeNormalize(0, 1, 1) == 0.5)
 }
+
+// OnPreRequest charges the prompt plus the prior output estimate; completion leaves the actual cost.
+func TestLAS_Estimate_ChargedAtPreRequestAndSettledAtCompletion(t *testing.T) {
+	s := &LASStrategy{chargeEstimateAtDispatch: true}
+	req := &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)}
+
+	s.OnPreRequest(nil, req)
+	assert.Equal(t, 100.0+2*priorOutputTokens, s.getOrCreateState("alpha").Service(time.Now(), 0))
+
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = 100
+	resp.Usage.CompletionTokens = 50
+	s.OnCompleted(nil, req, resp)
+	assert.Equal(t, 200.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
+}
+
+// The output estimate follows the program's completed requests.
+func TestLAS_Estimate_FollowsMeanCompletedOutput(t *testing.T) {
+	s := &LASStrategy{chargeEstimateAtDispatch: true}
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = 100
+	resp.Usage.CompletionTokens = 50
+	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "alpha"}, resp)
+	require.Equal(t, 200.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
+
+	s.OnPreRequest(nil, &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)})
+	assert.Equal(t, 200.0+100+2*50, s.getOrCreateState("alpha").Service(time.Now(), 0))
+}
+
+func TestLAS_OnPreRequest_NoChargeWithoutFlag(t *testing.T) {
+	s := &LASStrategy{}
+	s.OnPreRequest(nil, &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)})
+	assert.Equal(t, 0.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
+}
+
+// With a request in flight, the program just served loses the next Pick; with the flag off it
+// keeps winning until that request completes.
+func TestLAS_Estimate_InFlightRequestCountsAtPick(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flag bool
+		want string
+	}{
+		"flag_on":  {true, "alpha"},
+		"flag_off": {false, "beta"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &LASStrategy{weightService: 1.0, chargeEstimateAtDispatch: tc.flag}
+			now := time.Now()
+			s.getOrCreateState("alpha").AddService(300, now, 0)
+
+			s.OnPreRequest(nil, &fwksched.InferenceRequest{FairnessID: "beta", Body: tokenizedBody(100)})
+
+			idA, qA := makeInfo("alpha", now)
+			idB, qB := makeInfo("beta", now)
+			got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.FlowKey().ID)
+		})
+	}
+}

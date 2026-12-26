@@ -37,6 +37,8 @@ Under `turn-priority`:
 
 Orders programs by least attained service, so a program that has consumed fewer weighted tokens is dispatched first.
 
+A request is charged when it completes, so a program's requests in flight do not count against it, and in a burst it keeps winning `Pick` until its first completion is charged. With `lasChargeEstimateAtDispatch`, `PreRequest` also charges the dispatched request an estimate: its prompt tokens plus the program's mean completed output tokens (500 before the first completion), weighted like the actual cost. Completion then charges the actual cost minus that estimate. `PreRequest` runs off the dispatch path, so picks made in one burst-drain tick precede their estimates, as with turn depth (see [Trade-offs](#trade-offs)). The estimate is kept on the request, so an estimate whose request never reaches end of stream stays charged and decays with `lasHalfLifeSeconds`.
+
 ### `turn-priority`
 
 Orders programs by how deep their session is. A session that has already taken many turns most likely still has its prefix in the KV cache, so serving it again costs less prefill and finishing it frees the slot sooner.
@@ -131,6 +133,7 @@ flowControl:
 | `lasWeightService` | `0.8` | Weight on the inverted attained-service signal. Higher values prioritize underserved programs more aggressively. |
 | `lasWeightHeadWait` | `0.2` | Weight on the head-of-queue age. Acts as a tiebreaker on cold start when programs have equal attained service. |
 | `lasHalfLifeSeconds` | `60` | Wall-clock half-life of attained service. `0` disables decay, making attained service cumulative for the program's lifetime. |
+| `lasChargeEstimateAtDispatch` | `false` | Charge an estimated cost at `PreRequest` and settle it at completion (see [`las`](#las)). |
 | `turnPriorityTimeWeight` | `0.05` | (`turn-priority`) Score contribution per second of head wait, against one point per turn of depth. `turnPriorityTimeWeight * requestTTL` bounds the depth a waiting request can overcome, which at the default is 3 turns. `0` orders on depth alone, with longer head wait breaking ties. |
 | `turnPriorityInactivitySeconds` | `120` | (`turn-priority`) A program idle for longer than this has its next request scored as turn one. `0` disables the inactivity reset. Depth is still lost when the program is evicted after `evictionTtlSeconds`, or with session state, when `session-state-producer` evicts the session. |
 | `sessionStateProducerName` | unset | (`turn-priority`) Name of the `session-state-producer` instance whose session state is read. Unset selects the instance named `session-state-producer`, the name an unnamed instance gets. |
@@ -149,7 +152,8 @@ Each plugin instance owns two collectors under the `llm_d_epp` Prometheus subsys
 | `program_aware_avg_wait_time_milliseconds` | GaugeVec | `policy`, `program_id` | Cumulative running mean of flow-control queue wait time per program. |
 | `program_aware_attained_service_tokens` | GaugeVec | `policy`, `program_id` | Time-decayed attained service per program, in weighted tokens. Written by the LAS strategy. |
 
-`program_aware_attained_service_tokens` is written at request completion. Decay is folded in
+`program_aware_attained_service_tokens` is written at request completion, and with
+`lasChargeEstimateAtDispatch` also at `PreRequest`. Decay is folded in
 lazily, so an idle program's gauge holds the value from its last completion until the program
 completes another request. Scheduling reads the decayed value directly, so a flat series does not
 mean the scheduler is scoring the program on stale service.

@@ -233,6 +233,30 @@ func TestPreRequest_RecordsDispatchAndWait(t *testing.T) {
 	assert.Greater(t, m.AverageWaitTime(), 0.0)
 }
 
+// The estimate PreRequest stores on the request must be writable and readable
+// through the scopes the director hands PreRequest and ResponseBody.
+func TestEstimate_SettlesThroughScope(t *testing.T) {
+	plug, err := ProgramAwarePluginFactory("scoped-las-estimate", decoder(`{"lasChargeEstimateAtDispatch":true,"lasHalfLifeSeconds":0}`), nil)
+	require.NoError(t, err)
+	p := plug.(*ProgramAwarePlugin)
+	datalayer.RegisterScopeSpecs([]plugin.Plugin{p})
+	req := &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)}
+
+	scoped, violations := datalayer.ScopeRequest(logr.Discard(), fwkrh.PreRequestExtensionPoint, p, req)
+	require.NoError(t, p.PreRequest(context.Background(), scoped, nil))
+	require.NoError(t, violations.Write())
+
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = 100
+	resp.Usage.CompletionTokens = 50
+	scoped, violations = datalayer.ScopeRequest(logr.Discard(), fwkrh.ResponseCompleteExtensionPoint, p, req)
+	p.ResponseBody(context.Background(), scoped, resp, nil)
+	require.NoError(t, violations.Write())
+
+	las := p.strategy.(*LASStrategy)
+	assert.Equal(t, 200.0, las.getOrCreateState("alpha").Service(time.Now(), 0))
+}
+
 // The director hands PreRequest a request confined to the plugin's
 // declarations, so the enqueue time Pick stashed must be readable through it.
 func TestPreRequest_ReadsEnqueueTimeThroughScope(t *testing.T) {

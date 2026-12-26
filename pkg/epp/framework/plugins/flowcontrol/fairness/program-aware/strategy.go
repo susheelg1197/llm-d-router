@@ -52,10 +52,11 @@ func newStrategy(cfg Config, labels prometheus.Labels) (Strategy, error) {
 	switch cfg.Strategy {
 	case "", "las":
 		return &LASStrategy{
-			weightService:         cfg.LASWeightService,
-			weightHeadWait:        cfg.LASWeightHeadWait,
-			halfLifeSeconds:       cfg.LASHalfLifeSeconds,
-			attainedServiceTokens: newAttainedServiceCollector(labels),
+			weightService:            cfg.LASWeightService,
+			weightHeadWait:           cfg.LASWeightHeadWait,
+			halfLifeSeconds:          cfg.LASHalfLifeSeconds,
+			chargeEstimateAtDispatch: cfg.LASChargeEstimateAtDispatch,
+			attainedServiceTokens:    newAttainedServiceCollector(labels),
 		}, nil
 	case turnPriorityStrategyName:
 		return &turnPriorityStrategy{

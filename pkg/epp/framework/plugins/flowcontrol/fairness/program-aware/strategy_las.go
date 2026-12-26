@@ -25,6 +25,7 @@ import (
 	compbasemetrics "k8s.io/component-base/metrics"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -38,6 +39,13 @@ const (
 	weightOutputToken = 2
 )
 
+// priorOutputTokens is the output estimate for a program with no completed request.
+const priorOutputTokens = 500
+
+// estimateAttributeKey is the per-request attribute under which OnPreRequest stores the cost it
+// charged, for OnCompleted to settle.
+var estimateAttributeKey = plugin.NewDataKey("las-estimate", ProgramAwarePluginType)
+
 type lasState struct {
 	mu              sync.Mutex
 	attainedService float64
@@ -46,6 +54,10 @@ type lasState struct {
 	// service ages out in wall-clock time without the program ever being visited by Pick, and it
 	// accrues continuously, including while requests are in flight.
 	decayAnchor time.Time
+
+	// Completed output tokens, for the estimate charged at dispatch.
+	outputSum   float64
+	outputCount int
 }
 
 // decayLocked folds in the decay accrued since decayAnchor and advances the anchor to now.
@@ -79,8 +91,24 @@ func (s *lasState) AddService(cost float64, now time.Time, halfLifeSeconds float
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.decayLocked(now, halfLifeSeconds)
-	s.attainedService += cost
+	s.attainedService = max(s.attainedService+cost, 0)
 	return s.attainedService
+}
+
+func (s *lasState) recordOutput(tokens int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.outputSum += float64(tokens)
+	s.outputCount++
+}
+
+func (s *lasState) meanOutput() float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outputCount == 0 {
+		return priorOutputTokens
+	}
+	return s.outputSum / float64(s.outputCount)
 }
 
 func newAttainedServiceCollector(labels prometheus.Labels) *prometheus.GaugeVec {
@@ -102,6 +130,9 @@ type LASStrategy struct {
 	weightHeadWait        float64
 	halfLifeSeconds       float64
 	attainedServiceTokens *prometheus.GaugeVec
+
+	// chargeEstimateAtDispatch charges an estimated cost at PreRequest and settles it at completion.
+	chargeEstimateAtDispatch bool
 
 	state sync.Map // key: program ID (string), value: *lasState
 }
@@ -184,8 +215,28 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 	return best
 }
 
-func (s *LASStrategy) OnPreRequest(_ *ProgramMetrics, _ *fwksched.InferenceRequest) {}
+// OnPreRequest charges the dispatched request an estimate when chargeEstimateAtDispatch is set:
+// its prompt tokens plus the program's mean completed output tokens. Without it, a program is
+// charged only at completion, so it keeps winning Pick while its earlier dispatches are in flight.
+func (s *LASStrategy) OnPreRequest(_ *ProgramMetrics, request *fwksched.InferenceRequest) {
+	if !s.chargeEstimateAtDispatch || request == nil {
+		return
+	}
+	promptTokens := 0
+	if request.Body != nil {
+		promptTokens = request.Body.TokenizedRequest.TokenCount()
+	}
+	if promptTokens == 0 && request.RequestSizeBytes > 0 {
+		promptTokens = max(request.RequestSizeBytes/fwkrequest.BytesPerToken, 1)
+	}
+	id := programIDFor(request)
+	st := s.getOrCreateState(id)
+	cost := weightInputToken*float64(promptTokens) + weightOutputToken*st.meanOutput()
+	request.PutAttribute(estimateAttributeKey, cost)
+	setProgramGauge(s.attainedServiceTokens, id, st.AddService(cost, time.Now(), s.halfLifeSeconds))
+}
 
+// OnCompleted charges the actual cost, less any estimate charged at OnPreRequest.
 func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrh.Response) {
 	if request == nil || response == nil {
 		return
@@ -193,7 +244,16 @@ func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.Inference
 	promptTokens, completionTokens := response.ChargedTokens(request.Body, request.RequestSizeBytes)
 	cost := float64(weightInputToken*int64(promptTokens) + weightOutputToken*int64(completionTokens))
 	id := programIDFor(request)
-	service := s.getOrCreateState(id).AddService(cost, time.Now(), s.halfLifeSeconds)
+	st := s.getOrCreateState(id)
+	if s.chargeEstimateAtDispatch {
+		if !response.IsErrorResponse() {
+			st.recordOutput(completionTokens)
+		}
+		if estimate, ok := fwksched.ReadRequestAttribute[float64](request, estimateAttributeKey); ok {
+			cost -= estimate
+		}
+	}
+	service := st.AddService(cost, time.Now(), s.halfLifeSeconds)
 	setProgramGauge(s.attainedServiceTokens, id, service)
 }
 
