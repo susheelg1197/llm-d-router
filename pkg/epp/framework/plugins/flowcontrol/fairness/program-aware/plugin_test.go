@@ -260,7 +260,7 @@ func TestEstimate_SettlesThroughScope(t *testing.T) {
 // The director runs every instance's hooks on every request, so each instance must settle the
 // estimate it charged itself.
 func TestEstimate_InstancesKeepSeparateEstimates(t *testing.T) {
-	var plugins []*ProgramAwarePlugin
+	plugins := make([]*ProgramAwarePlugin, 0, 2)
 	for _, name := range []string{"las-one", "las-two"} {
 		plug, err := ProgramAwarePluginFactory(name, decoder(`{"lasChargeEstimateAtDispatch":true,"lasHalfLifeSeconds":0}`), nil)
 		require.NoError(t, err)
