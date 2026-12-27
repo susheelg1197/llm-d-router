@@ -56,6 +56,7 @@ func newStrategy(cfg Config, labels prometheus.Labels) (Strategy, error) {
 			weightHeadWait:           cfg.LASWeightHeadWait,
 			halfLifeSeconds:          cfg.LASHalfLifeSeconds,
 			chargeEstimateAtDispatch: cfg.LASChargeEstimateAtDispatch,
+			estimateKey:              estimateAttributeKey.WithNonEmptyProducerName(labels["policy"]),
 			attainedServiceTokens:    newAttainedServiceCollector(labels),
 		}, nil
 	case turnPriorityStrategyName:

@@ -43,7 +43,8 @@ const (
 const priorOutputTokens = 500
 
 // estimateAttributeKey is the per-request attribute under which OnPreRequest stores the cost it
-// charged, for OnCompleted to settle.
+// charged, for OnCompleted to settle. Each plugin instance scopes it to its own name, because every
+// instance charges and settles the same request.
 var estimateAttributeKey = plugin.NewDataKey("las-estimate", ProgramAwarePluginType)
 
 type lasState struct {
@@ -149,6 +150,7 @@ type LASStrategy struct {
 
 	// chargeEstimateAtDispatch charges an estimated cost at PreRequest and settles it at completion.
 	chargeEstimateAtDispatch bool
+	estimateKey              plugin.DataKey
 
 	state sync.Map // key: program ID (string), value: *lasState
 }
@@ -249,7 +251,7 @@ func (s *LASStrategy) OnPreRequest(_ *ProgramMetrics, request *fwksched.Inferenc
 	st := s.getOrCreateState(id)
 	cost := weightInputToken*float64(promptTokens) + weightOutputToken*st.meanOutput()
 	now := time.Now()
-	request.PutAttribute(estimateAttributeKey, lasEstimate{cost: cost, chargedAt: now})
+	request.PutAttribute(s.estimateKey, lasEstimate{cost: cost, chargedAt: now})
 	setProgramGauge(s.attainedServiceTokens, id, st.AddService(cost, now, s.halfLifeSeconds))
 }
 
@@ -265,10 +267,11 @@ func (s *LASStrategy) OnCompleted(_ *ProgramMetrics, request *fwksched.Inference
 	st := s.getOrCreateState(id)
 	now := time.Now()
 	if s.chargeEstimateAtDispatch {
-		if !response.IsErrorResponse() {
+		// A request cut short, or never answered by the model server, says nothing about output length.
+		if response.TerminationCause == fwkrh.TerminationCauseNatural && !response.IsErrorResponse() {
 			st.recordOutput(completionTokens)
 		}
-		if estimate, ok := fwksched.ReadRequestAttribute[lasEstimate](request, estimateAttributeKey); ok {
+		if estimate, ok := fwksched.ReadRequestAttribute[lasEstimate](request, s.estimateKey); ok {
 			cost -= estimate.remaining(now, s.halfLifeSeconds)
 		}
 	}

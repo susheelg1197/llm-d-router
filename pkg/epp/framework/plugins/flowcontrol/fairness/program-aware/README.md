@@ -37,7 +37,7 @@ Under `turn-priority`:
 
 Orders programs by least attained service, so a program that has consumed fewer weighted tokens is dispatched first.
 
-A request is charged when it completes, so a program's requests in flight do not count against it, and in a burst it keeps winning `Pick` until its first completion is charged. With `lasChargeEstimateAtDispatch`, `PreRequest` also charges the dispatched request an estimate: its prompt tokens plus the program's mean completed output tokens (500 before the first completion), weighted like the actual cost. Completion then charges the actual cost minus what decay has left of that estimate, so the total matches charging only at completion. `PreRequest` runs off the dispatch path, so picks made in one burst-drain tick precede their estimates, as with turn depth (see [Trade-offs](#trade-offs)). The estimate is kept on the request, so an estimate whose request never reaches end of stream stays charged and decays with `lasHalfLifeSeconds`.
+A request is charged when it completes, so a program's requests in flight do not count against it, and in a burst it keeps winning `Pick` until its first completion is charged. With `lasChargeEstimateAtDispatch`, `PreRequest` also charges the dispatched request an estimate: its prompt tokens plus the program's mean output tokens over requests that finished normally (500 before the first), weighted like the actual cost. Completion then charges the actual cost minus what decay has left of that estimate, so the total matches charging only at completion. `PreRequest` runs off the dispatch path, so picks can still precede their estimates, as with turn depth (see [Trade-offs](#trade-offs)); how many depends on the free slots and on how soon `PreRequest` runs. The estimate is kept on the request and settled at end of stream, including for requests that were cut short.
 
 ### `turn-priority`
 
@@ -154,8 +154,8 @@ Each plugin instance owns two collectors under the `llm_d_epp` Prometheus subsys
 
 `program_aware_attained_service_tokens` is written at request completion, and with
 `lasChargeEstimateAtDispatch` also at `PreRequest`. Decay is folded in
-lazily, so an idle program's gauge holds the value from its last completion until the program
-completes another request. Scheduling reads the decayed value directly, so a flat series does not
+lazily, so an idle program's gauge holds the value from its last charge until the program
+is charged again. Scheduling reads the decayed value directly, so a flat series does not
 mean the scheduler is scoring the program on stale service.
 
 ## Trade-offs

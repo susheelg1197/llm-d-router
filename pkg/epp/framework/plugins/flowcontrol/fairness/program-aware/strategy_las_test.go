@@ -371,10 +371,10 @@ func TestLAS_Estimate_SettlementAccountsForDecay(t *testing.T) {
 			// Move the charge into the past instead of sleeping.
 			st := s.getOrCreateState("alpha")
 			st.decayAnchor = st.decayAnchor.Add(-tc.elapsed)
-			estimate, ok := fwksched.ReadRequestAttribute[lasEstimate](req, estimateAttributeKey)
+			estimate, ok := fwksched.ReadRequestAttribute[lasEstimate](req, s.estimateKey)
 			require.True(t, ok)
 			estimate.chargedAt = estimate.chargedAt.Add(-tc.elapsed)
-			req.PutAttribute(estimateAttributeKey, estimate)
+			req.PutAttribute(s.estimateKey, estimate)
 
 			resp := &fwkrh.Response{EndOfStream: true}
 			resp.Usage.PromptTokens = 100
@@ -389,6 +389,7 @@ func TestLAS_Estimate_SettlementAccountsForDecay(t *testing.T) {
 func TestLAS_Estimate_FollowsMeanCompletedOutput(t *testing.T) {
 	s := &LASStrategy{chargeEstimateAtDispatch: true}
 	resp := &fwkrh.Response{EndOfStream: true}
+	resp.TerminationCause = fwkrh.TerminationCauseNatural
 	resp.Usage.PromptTokens = 100
 	resp.Usage.CompletionTokens = 50
 	s.OnCompleted(nil, &fwksched.InferenceRequest{FairnessID: "alpha"}, resp)
@@ -426,6 +427,29 @@ func TestLAS_Estimate_InFlightRequestCountsAtPick(t *testing.T) {
 			got := s.Pick(0, map[string]QueueInfo{idA: qA, idB: qB})
 			require.NotNil(t, got)
 			assert.Equal(t, tc.want, got.FlowKey().ID)
+		})
+	}
+}
+
+// A request that did not finish on its own says nothing about the program's output length, so it
+// settles its estimate without entering the mean.
+func TestLAS_Estimate_UnfinishedRequestsLeaveMeanUnchanged(t *testing.T) {
+	for _, cause := range []fwkrh.TerminationCause{
+		fwkrh.TerminationCauseClientDisconnect,
+		fwkrh.TerminationCauseEvicted,
+		fwkrh.TerminationCauseError,
+		fwkrh.TerminationCauseAnswered,
+		fwkrh.TerminationCauseNotObserved,
+	} {
+		t.Run(string(cause), func(t *testing.T) {
+			s := &LASStrategy{chargeEstimateAtDispatch: true}
+			req := &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)}
+			s.OnPreRequest(nil, req)
+			s.OnCompleted(nil, req, &fwkrh.Response{EndOfStream: true, TerminationCause: cause})
+			require.Equal(t, 0.0, s.getOrCreateState("alpha").Service(time.Now(), 0))
+
+			s.OnPreRequest(nil, &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)})
+			assert.Equal(t, 100.0+2*priorOutputTokens, s.getOrCreateState("alpha").Service(time.Now(), 0))
 		})
 	}
 }

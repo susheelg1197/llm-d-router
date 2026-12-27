@@ -257,6 +257,37 @@ func TestEstimate_SettlesThroughScope(t *testing.T) {
 	assert.Equal(t, 200.0, las.getOrCreateState("alpha").Service(time.Now(), 0))
 }
 
+// The director runs every instance's hooks on every request, so each instance must settle the
+// estimate it charged itself.
+func TestEstimate_InstancesKeepSeparateEstimates(t *testing.T) {
+	var plugins []*ProgramAwarePlugin
+	for _, name := range []string{"las-one", "las-two"} {
+		plug, err := ProgramAwarePluginFactory(name, decoder(`{"lasChargeEstimateAtDispatch":true,"lasHalfLifeSeconds":0}`), nil)
+		require.NoError(t, err)
+		plugins = append(plugins, plug.(*ProgramAwarePlugin))
+	}
+	datalayer.RegisterScopeSpecs([]plugin.Plugin{plugins[0], plugins[1]})
+	las := func(p *ProgramAwarePlugin) *LASStrategy { return p.strategy.(*LASStrategy) }
+	// Different output histories give the instances different estimates.
+	las(plugins[1]).getOrCreateState("alpha").recordOutput(50)
+
+	req := &fwksched.InferenceRequest{FairnessID: "alpha", Body: tokenizedBody(100)}
+	for _, p := range plugins {
+		scoped, violations := datalayer.ScopeRequest(logr.Discard(), fwkrh.PreRequestExtensionPoint, p, req)
+		require.NoError(t, p.PreRequest(context.Background(), scoped, nil))
+		require.NoError(t, violations.Write())
+	}
+	resp := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+	resp.Usage.PromptTokens = 100
+	resp.Usage.CompletionTokens = 50
+	for _, p := range plugins {
+		scoped, violations := datalayer.ScopeRequest(logr.Discard(), fwkrh.ResponseCompleteExtensionPoint, p, req)
+		p.ResponseBody(context.Background(), scoped, resp, nil)
+		require.NoError(t, violations.Write())
+		assert.Equal(t, 200.0, las(p).getOrCreateState("alpha").Service(time.Now(), 0), p.name)
+	}
+}
+
 // The director hands PreRequest a request confined to the plugin's
 // declarations, so the enqueue time Pick stashed must be readable through it.
 func TestPreRequest_ReadsEnqueueTimeThroughScope(t *testing.T) {

@@ -166,7 +166,10 @@ func (p *ProgramAwarePlugin) TypedName() plugin.TypedName {
 // plugin's own PreRequest to read back, and the LAS dispatch estimate that
 // PreRequest stashes for ResponseBody.
 func (p *ProgramAwarePlugin) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{enqueueTimeAttributeKey: time.Time{}, estimateAttributeKey: lasEstimate{}}
+	return map[plugin.DataKey]any{
+		enqueueTimeAttributeKey:                               time.Time{},
+		estimateAttributeKey.WithNonEmptyProducerName(p.name): lasEstimate{},
+	}
 }
 
 // Consumes declares the request data the configured strategy reads.
